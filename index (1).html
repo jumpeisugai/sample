@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CompactToDo</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .dragging { opacity: 0.5; }
+    .drag-over { border-color: #3b82f6 !important; }
+  </style>
+</head>
+<body class="bg-gray-50">
+
+<main class="max-w-sm mx-auto p-3 min-h-screen">
+  <!-- Header -->
+  <div class="flex items-center justify-between mb-3">
+    <h1 class="text-lg font-bold">CompactToDo</h1>
+    <span id="badge" class="bg-blue-100 text-blue-700 rounded-full px-2 py-0.5 text-xs">0</span>
+  </div>
+
+  <!-- Filter -->
+  <div class="flex gap-2 flex-wrap mb-3">
+    <button id="btn-all" onclick="setFilter('all')"
+      class="rounded-full text-xs px-3 py-1 bg-blue-500 text-white">すべて</button>
+    <button id="btn-today" onclick="setFilter('today')"
+      class="rounded-full text-xs px-3 py-1 bg-gray-100 text-gray-600 hover:bg-gray-200">今日</button>
+    <button id="btn-completed" onclick="toggleHideCompleted()"
+      class="rounded-full text-xs px-3 py-1 bg-gray-100 text-gray-600 hover:bg-gray-200">完了済み</button>
+  </div>
+
+  <!-- Input -->
+  <div class="flex flex-col gap-2 mb-3">
+    <input id="task-text" type="text" placeholder="タスクを入力..." maxlength="200"
+      class="w-full border border-gray-300 rounded px-3 py-2 text-sm"
+      onkeydown="if(event.key==='Enter') addTask()" />
+    <div class="flex items-center gap-1">
+      <span class="text-xs text-gray-500">🔔</span>
+      <input id="task-date" type="date"
+        class="flex-1 border border-gray-300 rounded px-2 py-1 text-xs text-gray-600"
+        onclick="this.showPicker()" />
+      <input id="task-time" type="time" value="19:00"
+        class="w-20 border border-gray-300 rounded px-2 py-1 text-xs text-gray-600" />
+    </div>
+    <button onclick="addTask()"
+      class="w-full bg-blue-500 text-white rounded py-2 text-sm hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed">
+      追加
+    </button>
+  </div>
+
+  <!-- Task List -->
+  <div id="task-list" class="mb-3"></div>
+
+  <!-- PiP Button -->
+  <div id="pip-container"></div>
+</main>
+
+<!-- Snooze Modal -->
+<div id="snooze-modal" class="hidden fixed inset-0 bg-black/40 flex items-center justify-center z-50">
+  <div class="bg-white rounded-xl shadow-xl p-6 w-72">
+    <h2 class="text-lg font-semibold mb-3">🔔 スヌーズ</h2>
+    <p id="snooze-task-text" class="text-sm text-gray-700 truncate mb-4"></p>
+    <button onclick="snoozeTask(10)"
+      class="w-full bg-blue-50 hover:bg-blue-100 text-blue-700 rounded py-2 text-sm mb-2">10分後</button>
+    <button onclick="snoozeTask(30)"
+      class="w-full bg-blue-50 hover:bg-blue-100 text-blue-700 rounded py-2 text-sm mb-2">30分後</button>
+    <button onclick="snoozeTask(60)"
+      class="w-full bg-blue-50 hover:bg-blue-100 text-blue-700 rounded py-2 text-sm mb-2">1時間後</button>
+    <button onclick="dismissSnooze()"
+      class="w-full text-gray-500 hover:text-gray-700 text-sm mt-1">閉じる</button>
+  </div>
+</div>
+
+<script>
+  // ── State ──────────────────────────────────────────────────────────────
+  let tasks = [];
+  let filterMode = 'all';   // 'all' | 'today'
+  let hideCompleted = true;
+  let snoozeTargetId = null;
+  let dragFromIndex = null;
+  let pipWindow = null;
+  let editingId = null;
+  let editDate = '';
+  let editTime = '19:00';
+
+  // ── Storage ────────────────────────────────────────────────────────────
+  function loadTasks() {
+    try {
+      const stored = localStorage.getItem('compact-todo-tasks');
+      if (stored) tasks = JSON.parse(stored);
+    } catch {}
+  }
+
+  function saveTasks() {
+    localStorage.setItem('compact-todo-tasks', JSON.stringify(tasks));
+  }
+
+  // ── Utils ──────────────────────────────────────────────────────────────
+  function isToday(notifyAt) {
+    if (!notifyAt) return false;
+    const target = new Date(notifyAt);
+    if (isNaN(target.getTime())) return false;
+    const now = new Date();
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const end   = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    return target >= start && target <= end;
+  }
+
+  function isExpired(notifyAt) {
+    if (!notifyAt) return false;
+    const target = new Date(notifyAt);
+    if (isNaN(target.getTime())) return false;
+    return target.getTime() < Date.now();
+  }
+
+  function isNearDeadline(notifyAt) {
+    if (!notifyAt) return false;
+    const target = new Date(notifyAt);
+    if (isNaN(target.getTime())) return false;
+    const diffMs = target.getTime() - Date.now();
+    return diffMs > 0 && diffMs <= 60 * 60 * 1000;
+  }
+
+  function formatNotifyAt(notifyAt) {
+    if (!notifyAt) return '';
+    const target = new Date(notifyAt);
+    if (isNaN(target.getTime())) return '';
+    return String(target.getHours()).padStart(2,'0') + ':' + String(target.getMinutes()).padStart(2,'0');
+  }
+
+  // ── Task operations ────────────────────────────────────────────────────
+  function addTask() {
+    const textEl = document.getElementById('task-text');
+    const dateEl = document.getElementById('task-date');
+    const timeEl = document.getElementById('task-time');
+    const text = textEl.value.trim();
+    if (!text) return;
+    const notifyAt = dateEl.value ? `${dateEl.value}T${timeEl.value}` : null;
+    tasks.push({
+      id: crypto.randomUUID(),
+      text,
+      completed: false,
+      notifyAt,
+      notified: false,
+      createdAt: new Date().toISOString(),
+    });
+    textEl.value = '';
+    saveTasks();
+    render();
+  }
+
+  function toggleTask(id) {
+    tasks = tasks.map(t => t.id === id ? { ...t, completed: !t.completed } : t);
+    saveTasks();
+    render();
+  }
+
+  function deleteTask(id) {
+    tasks = tasks.filter(t => t.id !== id);
+    saveTasks();
+    render();
+  }
+
+  function reorderTasks(from, to) {
+    const next = [...tasks];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    tasks = next;
+    saveTasks();
+    render();
+  }
+
+  function updateTask(id, patch) {
+    tasks = tasks.map(t => t.id === id ? { ...t, ...patch } : t);
+    saveTasks();
+    render();
+  }
+
+  function startEdit(id) {
+    const task = tasks.find(t => t.id === id);
+    if (!task) return;
+    editingId = id;
+    if (task.notifyAt) {
+      const parts = task.notifyAt.split('T');
+      editDate = parts[0] || '';
+      editTime = parts[1] || '19:00';
+    } else {
+      editDate = '';
+      editTime = '19:00';
+    }
+    render();
+  }
+
+  function saveEdit(id, text) {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const dateEl = document.getElementById('edit-date-' + id);
+    const timeEl = document.getElementById('edit-time-' + id);
+    const notifyAt = (dateEl && dateEl.value) ? `${dateEl.value}T${timeEl.value}` : null;
+    const current = tasks.find(t => t.id === id);
+    const notified = current && current.notifyAt === notifyAt ? current.notified : false;
+    tasks = tasks.map(t => t.id === id ? { ...t, text: trimmed, notifyAt, notified } : t);
+    saveTasks();
+    editingId = null;
+    render();
+  }
+
+  function cancelEdit() {
+    editingId = null;
+    render();
+  }
+
+  // ── Filter ─────────────────────────────────────────────────────────────
+  function setFilter(mode) {
+    filterMode = mode;
+    render();
+  }
+
+  function toggleHideCompleted() {
+    hideCompleted = !hideCompleted;
+    render();
+  }
+
+  function getFilteredTasks() {
+    return tasks
+      .filter(t => filterMode === 'today' ? isToday(t.notifyAt) || t.notifyAt === null : true)
+      .filter(t => hideCompleted ? !t.completed : true);
+  }
+
+  // ── Snooze ─────────────────────────────────────────────────────────────
+  function openSnoozeModal(task) {
+    snoozeTargetId = task.id;
+    document.getElementById('snooze-task-text').textContent = task.text;
+    document.getElementById('snooze-modal').classList.remove('hidden');
+  }
+
+  function dismissSnooze() {
+    snoozeTargetId = null;
+    document.getElementById('snooze-modal').classList.add('hidden');
+  }
+
+  function snoozeTask(minutes) {
+    if (!snoozeTargetId) return;
+    const now = new Date();
+    now.setMinutes(now.getMinutes() + minutes);
+    const y = now.getFullYear();
+    const mo = String(now.getMonth() + 1).padStart(2, '0');
+    const d  = String(now.getDate()).padStart(2, '0');
+    const h  = String(now.getHours()).padStart(2, '0');
+    const mi = String(now.getMinutes()).padStart(2, '0');
+    const newTime = `${y}-${mo}-${d}T${h}:${mi}`;
+    updateTask(snoozeTargetId, { notifyAt: newTime, notified: false });
+    dismissSnooze();
+  }
+
+  // ── Notifications ──────────────────────────────────────────────────────
+  function checkNotifications() {
+    const now = new Date();
+    for (const task of tasks) {
+      if (task.notifyAt && !task.notified && !task.completed) {
+        if (new Date(task.notifyAt) <= now) {
+          if (Notification.permission === 'granted') {
+            try {
+              new Notification(task.text, { body: '時刻になりました' });
+            } catch (e) {}
+          }
+          updateTask(task.id, { notified: true });
+          openSnoozeModal(task);
+        }
+      }
+    }
+  }
+
+  // ── PiP ────────────────────────────────────────────────────────────────
+  function calcPipHeight(pipTasks) {
+    const ROW_HEIGHT = 40, TIME_ROW_EXTRA = 16, PADDING = 56;
+    const content = pipTasks.reduce(
+      (sum, t) => sum + ROW_HEIGHT + (isToday(t.notifyAt) ? TIME_ROW_EXTRA : 0), 0
+    );
+    return Math.max(100, Math.min(600, content + PADDING));
+  }
+
+  function renderPip(pipDoc, pipTasks) {
+    pipDoc.body.innerHTML = '';
+    pipDoc.body.style.cssText = 'margin:0;padding:0;font-family:sans-serif;';
+    const container = pipDoc.createElement('div');
+    container.style.cssText = 'padding:8px;';
+
+    if (pipTasks.length === 0) {
+      container.textContent = 'タスクはありません';
+    } else {
+      pipTasks.forEach(task => {
+        const row = pipDoc.createElement('div');
+        const expired = isExpired(task.notifyAt) && !task.completed;
+        const nearDeadline = !expired && isNearDeadline(task.notifyAt) && !task.completed;
+        const highlightStyle = expired
+          ? 'background:#fff1f2;border:1px solid #f87171;border-radius:4px;padding:4px;'
+          : nearDeadline ? 'background:#fffbeb;border:1px solid #fbbf24;border-radius:4px;padding:4px;' : '';
+        row.style.cssText = `display:flex;align-items:center;gap:8px;margin-bottom:8px;${highlightStyle}`;
+
+        const cb = pipDoc.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = task.completed;
+        cb.addEventListener('change', () => { toggleTask(task.id); });
+
+        const labelCol = pipDoc.createElement('div');
+        labelCol.style.cssText = 'flex:1;min-width:0;';
+
+        const label = pipDoc.createElement('div');
+        label.textContent = task.text;
+        label.style.cssText = task.completed
+          ? 'text-decoration:line-through;color:#9ca3af;font-size:13px;'
+          : 'font-size:13px;';
+        labelCol.appendChild(label);
+
+        if (isToday(task.notifyAt)) {
+          const time = pipDoc.createElement('div');
+          time.textContent = `⏰ ${formatNotifyAt(task.notifyAt)}`;
+          time.style.cssText = 'font-size:11px;color:#9ca3af;';
+          labelCol.appendChild(time);
+        }
+
+        const delBtn = pipDoc.createElement('button');
+        delBtn.textContent = '🗑';
+        delBtn.style.cssText = 'font-size:14px;color:#9ca3af;background:none;border:none;cursor:pointer;padding:0;';
+        delBtn.addEventListener('click', () => { deleteTask(task.id); });
+
+        row.appendChild(cb);
+        row.appendChild(labelCol);
+        row.appendChild(delBtn);
+        container.appendChild(row);
+      });
+    }
+    pipDoc.body.appendChild(container);
+  }
+
+  async function openPiP() {
+    const incompleteTasks = tasks.filter(t => !t.completed);
+    const pipWin = await window.documentPictureInPicture.requestWindow({
+      width: 150,
+      height: calcPipHeight(incompleteTasks),
+    });
+    pipWindow = pipWin;
+
+    [...document.styleSheets].forEach(sheet => {
+      try {
+        if (sheet.href) {
+          const link = pipWin.document.createElement('link');
+          link.rel = 'stylesheet';
+          link.href = sheet.href;
+          pipWin.document.head.appendChild(link);
+        } else {
+          const style = pipWin.document.createElement('style');
+          [...sheet.cssRules].forEach(r => { style.textContent += r.cssText; });
+          pipWin.document.head.appendChild(style);
+        }
+      } catch {}
+    });
+
+    renderPip(pipWin.document, incompleteTasks);
+    pipWin.addEventListener('pagehide', () => { pipWindow = null; });
+  }
+
+  // ── Render ─────────────────────────────────────────────────────────────
+  function render() {
+    const filtered = getFilteredTasks();
+    const incompleteCount = tasks.filter(t => !t.completed).length;
+
+    // Title
+    document.title = incompleteCount > 0 ? `(${incompleteCount}) CompactToDo` : 'CompactToDo';
+
+    // Badge
+    document.getElementById('badge').textContent = incompleteCount;
+
+    // Filter buttons
+    const allBtn   = document.getElementById('btn-all');
+    const todayBtn = document.getElementById('btn-today');
+    const compBtn  = document.getElementById('btn-completed');
+
+    allBtn.className   = `rounded-full text-xs px-3 py-1 ${filterMode==='all'  ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`;
+    todayBtn.className = `rounded-full text-xs px-3 py-1 ${filterMode==='today'? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`;
+    compBtn.className  = `rounded-full text-xs px-3 py-1 ${!hideCompleted       ? 'bg-green-500 text-white': 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`;
+
+    // Task list
+    const listEl = document.getElementById('task-list');
+    if (filtered.length === 0) {
+      listEl.innerHTML = '<div class="flex items-center justify-center py-12 text-gray-400">タスクはありません</div>';
+    } else {
+      listEl.innerHTML = '';
+      const ul = document.createElement('ul');
+      ul.className = 'overflow-y-auto';
+      filtered.forEach((task, index) => {
+        const expired = isExpired(task.notifyAt) && !task.completed;
+        const nearDeadline = !expired && isNearDeadline(task.notifyAt) && !task.completed;
+        const li = document.createElement('li');
+        li.className = [
+          'flex items-center gap-2 p-2 border rounded mb-1 text-sm',
+          expired ? 'bg-red-50 border-red-400' : nearDeadline ? 'bg-amber-50 border-amber-400' : 'bg-white',
+        ].join(' ');
+        li.draggable = true;
+
+        li.addEventListener('dragstart', () => {
+          dragFromIndex = index;
+          li.classList.add('dragging');
+        });
+        li.addEventListener('dragend', () => {
+          li.classList.remove('dragging');
+          document.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
+        });
+        li.addEventListener('dragover', e => {
+          e.preventDefault();
+          document.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
+          li.classList.add('drag-over');
+        });
+        li.addEventListener('drop', () => {
+          li.classList.remove('drag-over');
+          if (dragFromIndex !== null && dragFromIndex !== index) {
+            reorderTasks(dragFromIndex, index);
+          }
+          dragFromIndex = null;
+        });
+
+        if (task.id === editingId) {
+          // 編集モード
+          li.draggable = false;
+          li.style.cssText = 'flex-direction:column; align-items:stretch;';
+
+          // テキスト入力行
+          const topRow = document.createElement('div');
+          topRow.style.cssText = 'display:flex; align-items:center; gap:4px;';
+
+          const input = document.createElement('input');
+          input.type = 'text';
+          input.value = task.text;
+          input.maxLength = 200;
+          input.autofocus = true;
+          input.style.cssText = 'flex:1; border:1px solid #60a5fa; border-radius:4px; padding:2px 8px; font-size:13px;';
+          input.addEventListener('keydown', e => {
+            if (e.key === 'Enter') saveEdit(task.id, input.value);
+            if (e.key === 'Escape') cancelEdit();
+          });
+
+          const saveBtn = document.createElement('button');
+          saveBtn.textContent = '✔';
+          saveBtn.style.cssText = 'font-size:14px; color:#22c55e; background:none; border:none; cursor:pointer;';
+          saveBtn.addEventListener('click', () => saveEdit(task.id, input.value));
+
+          const cancelBtn = document.createElement('button');
+          cancelBtn.textContent = '✕';
+          cancelBtn.style.cssText = 'font-size:14px; color:#9ca3af; background:none; border:none; cursor:pointer;';
+          cancelBtn.addEventListener('click', () => cancelEdit());
+
+          topRow.appendChild(input);
+          topRow.appendChild(saveBtn);
+          topRow.appendChild(cancelBtn);
+
+          // 日付・時刻行
+          const bottomRow = document.createElement('div');
+          bottomRow.style.cssText = 'display:flex; align-items:center; gap:4px; margin-top:4px;';
+
+          const bellSpan = document.createElement('span');
+          bellSpan.textContent = '🔔';
+
+          const dateInput = document.createElement('input');
+          dateInput.type = 'date';
+          dateInput.id = 'edit-date-' + task.id;
+          dateInput.value = editDate;
+          dateInput.style.cssText = 'flex:1; border:1px solid #d1d5db; border-radius:4px; padding:2px 8px; font-size:12px;';
+          dateInput.addEventListener('click', () => dateInput.showPicker());
+
+          const timeInput = document.createElement('input');
+          timeInput.type = 'time';
+          timeInput.id = 'edit-time-' + task.id;
+          timeInput.value = editTime;
+          timeInput.style.cssText = 'width:80px; border:1px solid #d1d5db; border-radius:4px; padding:2px 8px; font-size:12px;';
+
+          bottomRow.appendChild(bellSpan);
+          bottomRow.appendChild(dateInput);
+          bottomRow.appendChild(timeInput);
+
+          li.appendChild(topRow);
+          li.appendChild(bottomRow);
+
+          // autofocus は DOM 挿入後に手動でフォーカス
+          setTimeout(() => input.focus(), 0);
+        } else {
+          // 通常モード
+
+          // Drag handle
+          const handle = document.createElement('span');
+          handle.className = 'cursor-grab text-gray-400 select-none';
+          handle.textContent = '⠿';
+
+          // Checkbox
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = task.completed;
+          cb.className = 'shrink-0';
+          cb.addEventListener('change', () => toggleTask(task.id));
+
+          // Text
+          const textSpan = document.createElement('span');
+          textSpan.className = ['flex-1', task.completed ? 'line-through text-gray-400' : ''].filter(Boolean).join(' ');
+          textSpan.textContent = task.text;
+
+          li.appendChild(handle);
+          li.appendChild(cb);
+          li.appendChild(textSpan);
+
+          // Notify badge
+          if (task.notifyAt !== null) {
+            const badge = document.createElement('span');
+            badge.className = 'text-xs text-gray-500 shrink-0';
+            badge.textContent = `${task.notified ? '✓' : '🔔'} ${formatNotifyAt(task.notifyAt)}`;
+            li.appendChild(badge);
+          }
+
+          // Edit
+          const editBtn = document.createElement('button');
+          editBtn.style.cssText = 'font-size:14px; color:#9ca3af; background:none; border:none; cursor:pointer;';
+          editBtn.setAttribute('aria-label', '編集');
+          editBtn.textContent = '✏';
+          editBtn.addEventListener('click', () => startEdit(task.id));
+          li.appendChild(editBtn);
+
+          // Delete
+          const delBtn = document.createElement('button');
+          delBtn.className = 'text-gray-400 hover:text-red-500 shrink-0';
+          delBtn.setAttribute('aria-label', '削除');
+          delBtn.textContent = '🗑';
+          delBtn.addEventListener('click', () => deleteTask(task.id));
+          li.appendChild(delBtn);
+        }
+
+        ul.appendChild(li);
+      });
+      listEl.appendChild(ul);
+    }
+
+    // PiP button
+    const pipContainer = document.getElementById('pip-container');
+    if ('documentPictureInPicture' in window) {
+      pipContainer.innerHTML = `
+        <button onclick="openPiP()"
+          class="w-full mt-2 bg-indigo-500 text-white rounded py-2 text-sm hover:bg-indigo-600">
+          🖼 PiPで開く
+        </button>`;
+    } else {
+      pipContainer.innerHTML = '';
+    }
+
+    // Update PiP window if open
+    if (pipWindow && !pipWindow.closed) {
+      const incomplete = tasks.filter(t => !t.completed);
+      renderPip(pipWindow.document, incomplete);
+      pipWindow.resizeTo(150, calcPipHeight(incomplete));
+    }
+  }
+
+  // ── Init ───────────────────────────────────────────────────────────────
+  loadTasks();
+  render();
+  checkNotifications(); // 起動時に即座に通知チェック
+  setInterval(() => {
+    checkNotifications();
+    render(); // 毎分render()を呼びハイライトを自動更新
+  }, 60_000);
+  // 通知許可をリクエスト（許可状態に関わらずcheckNotificationsは別途実行済み）
+  if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+    Notification.requestPermission().catch(() => {});
+  }
+</script>
+</body>
+</html>
